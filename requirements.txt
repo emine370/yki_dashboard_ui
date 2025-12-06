@@ -1,0 +1,10 @@
+PyQt5
+PyQtWebEngine
+pymavlink
+pyserial
+requests
+folium
+opencv-python
+pyzbar
+numpy
+Flask

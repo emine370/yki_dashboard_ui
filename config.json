@@ -1,0 +1,9 @@
+{
+  "server_ip": "127.0.0.1",
+  "server_port": 5000,
+  "username": "kgmtoy",
+  "password": "W2naaUEUR6",
+  "team_number": 39,
+  "serial_port": "COM3",
+  "baudrate": 57600
+}
