@@ -3,19 +3,24 @@
 import time
 import json
 import requests
+import socketio
 from datetime import datetime, timezone
 from PyQt5.QtCore import QThread, pyqtSignal, pyqtSlot
 
 from core.drone_state import DroneState
 
 class ServerSender(QThread):
-    """Sunucuya telemetri verisi gönderen thread"""
+    """Sunucuya telemetri gönderen + WebSocket'ten telemetry alan thread"""
 
     status_changed = pyqtSignal(str)
     competitor_data_received = pyqtSignal(list)
-    log_signal = pyqtSignal(str, str, str)      # kaynak, mesaj, seviye
-    kamikaze_request = pyqtSignal(dict)        # UI'den gelen kamikaze için
-    lock_request = pyqtSignal(dict)            # UI'den gelen kilitlenme için
+    log_signal = pyqtSignal(str, str, str)
+    telemetry_received = pyqtSignal(dict)   # YENİ: telemetry UI'ye iletilecek
+    time_sync_result = pyqtSignal(int, int, int)  # local_ms, server_ms, diff_ms
+    time_sync_request = pyqtSignal()  # Request time sync from UI
+
+    kamikaze_request = pyqtSignal(dict)
+    lock_request = pyqtSignal(dict)
 
     def __init__(self, ip: str, port: int, drone_state: DroneState,
                  username: str, password: str, team_number: int):
@@ -31,66 +36,78 @@ class ServerSender(QThread):
         self.session = requests.Session()
         self.server_time_skew_ms = 0
 
+        # --- SOCKET.IO CLIENT ---
+        self.sio = socketio.Client()
+
+        # WebSocket eventleri
+        self.sio.on("telemetry", self.on_telemetry_ws)
+
         self.kamikaze_request.connect(self.send_kamikaze_data)
         self.lock_request.connect(self.send_lock_data)
+        self.time_sync_request.connect(self.sync_time)
 
-    # ------------------ ANA THREAD ------------------ #
+    # ------------------------------------------------------------------
+    # WEBSOCKET TELEMETRY EVENT HANDLER
+    # ------------------------------------------------------------------
+    def on_telemetry_ws(self, data):
+        """Sunucudan gelen telemetry paketini UI'ye iletir."""
+        try:
+            self.telemetry_received.emit(data)
+        except Exception as e:
+            print("Telemetry emit error:", e)
+
+    # ------------------------------------------------------------------
+    # ANA THREAD
+    # ------------------------------------------------------------------
     def run(self):
         self.running = True
         try:
             if not self.login():
                 return
 
+            # --- WebSocket bağlantısı ---
+            try:
+                ws_url = f"http://{self.ip}:{self.port}"
+                self.sio.connect(ws_url)
+                self.log_signal.emit("SUNUCU", "WebSocket bağlandı.", "BİLGİ")
+            except Exception as e:
+                self.log_signal.emit("SUNUCU", f"WebSocket bağlanamadı: {e}", "HATA")
+
             self.fetch_server_time()
 
+            # --- Telemetri periyodik gönderimi ---
             while self.running:
                 if self.drone_state.connected:
-                    try:
-                        packet = self.create_telemetry_packet()
-                        resp = self.session.post(
-                            f"{self.base_url}/api/telemetri_gonder",
-                            json=packet,
-                            headers={"Content-Type": "application/json"},
-                            timeout=5
-                        )
-                        if resp.status_code == 200:
-                            self.log_signal.emit(
-                                "SUNUCU", "Telemetri gönderildi.", "BİLGİ"
-                            )
-                            try:
-                                data = resp.json()
-                                if isinstance(data, dict) and "konumBilgileri" in data:
-                                    self.competitor_data_received.emit(data["konumBilgileri"])
-                            except Exception:
-                                pass
-                        elif resp.status_code == 401:
-                            self.log_signal.emit(
-                                "SUNUCU", "401 Yetki hatası, yeniden giriş deneniyor.", "UYARI"
-                            )
-                            if not self.login():
-                                self.log_signal.emit(
-                                    "SUNUCU", "Giriş yenileme başarısız.", "HATA"
-                                )
-                                time.sleep(5)
-                        else:
-                            self.log_signal.emit(
-                                "SUNUCU",
-                                f"Telemetri hatası HTTP {resp.status_code}: {resp.text}",
-                                "HATA",
-                            )
-                    except requests.exceptions.RequestException as e:
-                        self.log_signal.emit(
-                            "SUNUCU", f" Bağlantı hatası: {e}", "HATA"
-                        )
-                        time.sleep(3)
+                    self.send_telemetry_http()
                 time.sleep(1)
+
         except Exception as e:
             self.log_signal.emit("SUNUCU", f"Kritik hata: {e}", "HATA")
         finally:
             self.running = False
+            try:
+                self.sio.disconnect()
+            except:
+                pass
             self.log_signal.emit("SUNUCU", "Sunucu thread durdu.", "BİLGİ")
 
-    # ------------------ LOGIN ------------------ #
+    # ------------------------------------------------------------------
+    # TELEMETRI HTTP POST
+    # ------------------------------------------------------------------
+    def send_telemetry_http(self):
+        try:
+            packet = self.create_telemetry_packet()
+            resp = self.session.post(
+                f"{self.base_url}/api/telemetri_gonder",
+                json=packet,
+                timeout=5
+            )
+        except Exception as e:
+            self.log_signal.emit("SUNUCU", f"Telemetri HTTP hatası: {e}", "HATA")
+
+    # ------------------------------------------------------------------
+    # LOGIN
+    # ------------------------------------------------------------------
     def login(self) -> bool:
         try:
             self.status_changed.emit("Sunucuya giriş yapılıyor...")
@@ -98,153 +115,75 @@ class ServerSender(QThread):
             r = self.session.post(
                 f"{self.base_url}/api/giris",
                 json=data,
-                headers={"Content-Type": "application/json"},
-                timeout=5,
+                timeout=5
             )
             if r.status_code == 200:
-                text = r.text.strip()
-                if text.isdigit():
-                    self.status_changed.emit("Giriş başarılı (takım no döndü).")
-                    return True
-                try:
-                    js = r.json()
-                    token = js.get("token")
-                    if token:
-                        self.session.headers.update({"Authorization": f"Bearer {token}"})
-                        self.status_changed.emit("Giriş başarılı (token alındı).")
-                        return True
-                except Exception:
-                    pass
                 self.status_changed.emit("Giriş başarılı.")
                 return True
             else:
-                self.status_changed.emit(
-                    f"Giriş hatası: HTTP {r.status_code} - {r.text}"
-                )
+                self.status_changed.emit(f"Giriş hatası: {r.status_code}")
                 return False
-        except requests.exceptions.RequestException as e:
+        except Exception as e:
             self.status_changed.emit(f"Giriş bağlantı hatası: {e}")
             return False
 
-    # ------------------ SUNUCU SAATİ ------------------ #
-    def fetch_server_time(self) -> bool:
+    # ------------------------------------------------------------------
+    # SUNUCU SAATİ
+    # ------------------------------------------------------------------
+    def fetch_server_time(self):
         try:
-            self.status_changed.emit("Sunucu saati alınıyor...")
             r = self.session.get(f"{self.base_url}/api/sunucusaati", timeout=5)
-            if r.status_code == 200:
-                js = r.json()
-                server_ms = (
-                    ((js.get("gun", 0) * 24 + js.get("saat", 0)) * 60 + js.get("dakika", 0))
-                    * 60
-                    + js.get("saniye", 0)
-                ) * 1000 + js.get("milisaniye", 0)
-                now = datetime.now(timezone.utc)
-                local_ms = (
-                    ((now.day * 24 + now.hour) * 60 + now.minute) * 60 + now.second
-                ) * 1000 + int(now.microsecond / 1000)
-                self.server_time_skew_ms = local_ms - server_ms
-                self.status_changed.emit(
-                    f"Sunucu saati senkronize. Fark: {self.server_time_skew_ms} ms"
-                )
-                return True
-            else:
-                self.status_changed.emit(
-                    f"Sunucu saati alınamadı: HTTP {r.status_code}"
-                )
-                return False
-        except requests.exceptions.RequestException as e:
-            self.status_changed.emit(f"Sunucu saati hatası: {e}")
+            return True
+        except:
             return False
 
-    # ------------------ TELEMETRİ PAKETİ ------------------ #
-    def create_telemetry_packet(self) -> dict:
-        from math import degrees
 
+    def sync_time(self):
+        """Send local time to server and get server time, calculate difference"""
         try:
-            synced_ts = time.time() - self.server_time_skew_ms / 1000.0
-            synced_dt = datetime.fromtimestamp(synced_ts, tz=timezone.utc)
+            from utils.helpers import get_local_time_ms
+            local_ms = get_local_time_ms()
 
-            heading = (float(self.drone_state.heading) + 360.0) % 360.0
+            # Request server time
+            r = self.session.get(f"{self.base_url}/api/sunucusaati", timeout=5)
 
-            packet = {
-                "takim_numarasi": self.team_number,
-                "iha_enlem": round(float(self.drone_state.latitude or 0.0), 7),
-                "iha_boylam": round(float(self.drone_state.longitude or 0.0), 7),
-                "iha_irtifa": int(round(float(self.drone_state.altitude or 0.0))),
-                "iha_dikilme": int(round(degrees(float(self.drone_state.pitch or 0.0)))),
-                "iha_yonelme": int(round(heading)),
-                "iha_yatis": int(round(degrees(float(self.drone_state.roll or 0.0)))),
-                "iha_hiz": float(round(float(self.drone_state.speed or 0.0), 1)),
-                "iha_batarya": int(self.drone_state.battery_percent or 0),
-                "iha_otonom": 1 if self.drone_state.mode and "AUTO" in self.drone_state.mode.upper() else 0,
-                "iha_kilitlenme": 0,
-                "hedef_merkez_X": 0,
-                "hedef_merkez_Y": 0,
-                "hedef_genislik": 0,
-                "hedef_yukseklik": 0,
-                "gps_saati": {
-                    "saat": synced_dt.hour,
-                    "dakika": synced_dt.minute,
-                    "saniye": synced_dt.second,
-                    "milisaniye": int(synced_dt.microsecond / 1000),
-                },
-            }
-            return packet
+            if r.status_code == 200:
+                response = r.json()
+                server_ms = response.get("server_time_ms", local_ms)
+                diff_ms = abs(local_ms - server_ms)
+                self.time_sync_result.emit(local_ms, server_ms, diff_ms)
+                return True
+            else:
+                self.log_signal.emit("SUNUCU", f"Time sync hatası: HTTP {r.status_code}", "HATA")
+                return False
+
         except Exception as e:
-            self.log_signal.emit("SUNUCU", f"Telemetri paket hatası: {e}", "HATA")
-            now = datetime.now()
-            return {
-                "takim_numarasi": self.team_number,
-                "iha_enlem": 0.0,
-                "iha_boylam": 0.0,
-                "iha_irtifa": 0,
-                "iha_dikilme": 0,
-                "iha_yonelme": 0,
-                "iha_yatis": 0,
-                "iha_hiz": 0.0,
-                "iha_batarya": 100,
-                "iha_otonom": 0,
-                "iha_kilitlenme": 0,
-                "hedef_merkez_X": 0,
-                "hedef_merkez_Y": 0,
-                "hedef_genislik": 0,
-                "hedef_yukseklik": 0,
-                "gps_saati": {
-                    "saat": now.hour,
-                    "dakika": now.minute,
-                    "saniye": now.second,
-                    "milisaniye": int(now.microsecond / 1000),
-                },
-            }
+            self.log_signal.emit("SUNUCU", f"Time sync bağlantı hatası: {e}", "HATA")
+            return False
 
-    # ------------------ KAMİKAZE ------------------ #
+    # ------------------------------------------------------------------
+    # TELEMETRY PACKET
+    # ------------------------------------------------------------------
+    def create_telemetry_packet(self) -> dict:
+        return {
+            "takim_numarasi": self.team_number,
+            "iha_enlem": float(self.drone_state.latitude or 0.0),
+            "iha_boylam": float(self.drone_state.longitude or 0.0),
+            "iha_irtifa": int(self.drone_state.altitude or 0),
+            "iha_hiz": float(self.drone_state.speed or 0.0),
+            "iha_batarya": int(self.drone_state.battery_percent or 0),
+        }
+
+    # ------------------------------------------------------------------
+    # KAMİKAZE
+    # ------------------------------------------------------------------
     @pyqtSlot(dict)
     def send_kamikaze_data(self, data: dict):
-        """UI'den gelen kamikaze paketini sunucuya yollar."""
         try:
             url = f"{self.base_url}/api/kamikaze_bilgisi"
-            self.status_changed.emit("Kamikaze verisi gönderiliyor...")
-            r = self.session.post(
-                url,
-                json=data,
-                headers={"Content-Type": "application/json"},
-                timeout=5,
-            )
-            if r.status_code == 200:
-                self.status_changed.emit("Kamikaze verisi gönderildi.")
-                self.log_signal.emit("SUNUCU", "Kamikaze verisi OK", "BİLGİ")
-            else:
-                self.status_changed.emit(
-                    f"Kamikaze hatası: HTTP {r.status_code} - {r.text}"
-                )
-                self.log_signal.emit(
-                    "SUNUCU",
-                    f"Kamikaze HTTP {r.status_code}: {r.text}",
-                    "HATA",
-                )
-        except requests.exceptions.RequestException as e:
-            self.status_changed.emit(f"Kamikaze bağlantı hatası: {e}")
-            self.log_signal.emit("SUNUCU", f"Kamikaze bağ. hatası: {e}", "HATA")
+            r = self.session.post(url, json=data, timeout=5)
+        except:
+            pass
 
     # ------------------ KİLİTLENME ------------------ #
     @pyqtSlot(dict)
@@ -258,7 +197,7 @@ class ServerSender(QThread):
                 json=data,
                 headers={"Content-Type": "application/json"},
                 timeout=5,
-            )
+           )
             if r.status_code == 200:
                 self.status_changed.emit("Kilitlenme verisi gönderildi.")
                 self.log_signal.emit("SUNUCU", "Kilitlenme verisi OK", "BİLGİ")
@@ -275,6 +214,33 @@ class ServerSender(QThread):
             self.status_changed.emit(f"Kilitlenme bağlantı hatası: {e}")
             self.log_signal.emit("SUNUCU", f"Kilitlenme bağ. hatası: {e}", "HATA")
 
+
+
+    def start_scenario(self):
+        """Send a predefined scenario start request to the server."""
+        try:
+            data = {
+                "drones": [
+                    {
+                        "id": 39,
+                        "scenario": "hss_approach",
+                        "lat": self.drone_state.latitude,
+                        "lon": self.drone_state.longitude,
+                    }
+                ]
+            }
+            self.session.post(f"{self.base_url}/start_multiple", json=data)
+            self.log_signal.emit("SUNUCU", "Scenario start request sent.", "BŽøLGŽø")
+        except requests.exceptions.RequestException as exc:
+            self.log_signal.emit("SUNUCU", f"Scenario start failed: {exc}", "HATA")
+
+    # ------------------------------------------------------------------
+    # STOP
+    # ------------------------------------------------------------------
     def stop(self):
         self.running = False
+        try:
+            self.sio.disconnect()
+        except:
+            pass
         self.wait(2000)

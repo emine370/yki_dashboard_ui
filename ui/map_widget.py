@@ -8,6 +8,7 @@ import folium
 from PyQt5.QtWebEngineWidgets import QWebEngineView
 from PyQt5.QtCore import QUrl
 
+
 class MapWidget(QWebEngineView):
     """Drone ve rakipleri gösteren harita widget'i"""
 
@@ -19,8 +20,7 @@ class MapWidget(QWebEngineView):
         self.current_lon = 32.8597
         self.current_alt = 0.0
         self.current_heading = 0.0
-
-        self.competitors = {}   # {takim_no: dict}
+        self.markers = {}  # key: marker_id, value: marker payload
         self.last_update = 0
 
         self.temp_dir = tempfile.mkdtemp()
@@ -29,6 +29,16 @@ class MapWidget(QWebEngineView):
         self.update_map(force=True)
 
     def update_own(self, lat: float, lon: float, alt: float, heading: float):
+        self._upsert_marker(
+            marker_id="OUR_DRONE",
+            lat=lat,
+            lon=lon,
+            alt=alt,
+            heading=heading,
+            color="#00aaff",
+            radius=7,
+            label="Bizim IHA",
+        )
         self.current_lat = lat
         self.current_lon = lon
         self.current_alt = alt
@@ -37,11 +47,59 @@ class MapWidget(QWebEngineView):
 
     def update_competitors(self, competitor_list):
         """ServerSender'dan gelen rakip listesi"""
-        self.competitors.clear()
+        # Eski rakip marker'larını temizle (kilitli hedef hariç)
+        self.markers = {
+            k: v for k, v in self.markers.items()
+            if not (k.startswith("TARGET_") and k != "TARGET_LOCKED")
+        }
+
         for c in competitor_list:
             if isinstance(c, dict) and "takim_numarasi" in c:
-                self.competitors[c["takim_numarasi"]] = c
+                team_id = c["takim_numarasi"]
+                lat = c.get("iha_enlem", 0)
+                lon = c.get("iha_boylam", 0)
+                alt = c.get("iha_irtifa", 0)
+                heading = c.get("heading", 0)
+                self._upsert_marker(
+                    marker_id=f"TARGET_{team_id}",
+                    lat=lat,
+                    lon=lon,
+                    alt=alt,
+                    heading=heading,
+                    color="#ff3333",
+                    radius=6,
+                    label=f"Rakip {team_id}",
+                )
         self.update_map()
+
+    def update_locked_target(self, lat: float, lon: float, alt: float, heading: float):
+        """Kilitli hedefi güncel konumuyla tek marker olarak tut."""
+        self._upsert_marker(
+            marker_id="TARGET_LOCKED",
+            lat=lat,
+            lon=lon,
+            alt=alt,
+            heading=heading,
+            color="#ffa500",
+            radius=7,
+            label="Kilitli Hedef",
+        )
+        self.update_map(force=True)
+
+    def update_custom_marker(self, marker_id: str, lat: float, lon: float, alt: float, heading: float, color: str = "#8e44ad", radius: int = 6, label: str = None, force: bool = False):
+        """Özel marker upsert; OUR_DRONE haricindeki noktalar için kullan."""
+        label = label or marker_id
+        self._upsert_marker(
+            marker_id=marker_id,
+            lat=lat,
+            lon=lon,
+            alt=alt,
+            heading=heading,
+            color=color,
+            radius=radius,
+            label=label,
+        )
+        self.update_map(force=force)
 
     def update_map(self, force: bool = False):
         now = time.time()
@@ -60,34 +118,40 @@ class MapWidget(QWebEngineView):
             control=True,
         ).add_to(m)
 
-        # Drone marker
-        folium.CircleMarker(
-            [self.current_lat, self.current_lon],
-            radius=7,
-            color="#00aaff",
-            fill=True,
-            fill_opacity=0.9,
-            popup=f"Bizim IHA\nAlt: {self.current_alt} m\nHeading: {self.current_heading}",
-        ).add_to(m)
-
-        # Rakipler
-        for team_id, c in self.competitors.items():
-            lat = c.get("iha_enlem", 0)
-            lon = c.get("iha_boylam", 0)
-            alt = c.get("iha_irtifa", 0)
+        for marker in self.markers.values():
+            lat = marker.get("lat", 0)
+            lon = marker.get("lon", 0)
             if lat == 0 and lon == 0:
                 continue
+            alt = marker.get("alt", 0.0)
+            heading = marker.get("heading", 0.0)
+            label = marker.get("label", "Marker")
+            popup = f"{label}\nAlt: {alt} m\nHeading: {heading}"
             folium.CircleMarker(
                 [lat, lon],
-                radius=6,
-                color="#ff3333",
+                radius=marker.get("radius", 6),
+                color=marker.get("color", "#007bff"),
                 fill=True,
                 fill_opacity=0.9,
-                popup=f"Rakip {team_id}\nAlt: {alt} m",
+                popup=popup,
             ).add_to(m)
 
         m.save(self.map_file)
         self.load(QUrl.fromLocalFile(self.map_file))
+
+    def _upsert_marker(self, marker_id: str, lat: float, lon: float, alt: float, heading: float, color: str, radius: int, label: str):
+        """Tek bir marker'ı ID bazlı upsert eder."""
+        if marker_id is None:
+            return
+        self.markers[marker_id] = {
+            "lat": lat,
+            "lon": lon,
+            "alt": alt,
+            "heading": heading,
+            "color": color,
+            "radius": radius,
+            "label": label,
+        }
 
     def closeEvent(self, event):
         try:

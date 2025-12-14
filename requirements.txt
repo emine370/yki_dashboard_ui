@@ -1,6 +1,7 @@
 PyQt5
 PyQtWebEngine
 pymavlink
+dronekit
 pyserial
 requests
 folium
@@ -8,3 +9,4 @@ opencv-python
 pyzbar
 numpy
 Flask
+python-socketio
